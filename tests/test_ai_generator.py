@@ -193,3 +193,60 @@ def test_clean_message_preserves_full_expressive_subjects():
     expressive = "feat: enhance commit message generation with detailed mode, candidate selection, and interactive workflows"
     cleaned = _clean_message(expressive)
     assert cleaned == expressive
+
+
+def test_clean_message_strips_multiline_preamble_and_fences():
+    raw = (
+        "Here is the commit message in the format specified:\n\n"
+        "```\n"
+        "fix(ai): strip conversational preambles before extracting subject\n"
+        "```"
+    )
+    assert _clean_message(raw) == "fix(ai): strip conversational preambles before extracting subject"
+
+
+def test_clean_message_strips_preamble_in_detailed_mode():
+    raw = (
+        "Sure, here is the commit message in the format specified:\n"
+        "```\n"
+        "feat(auth): add refresh token rotation\n\n"
+        "- Rotate refresh tokens on each use\n"
+        "```\n"
+        "Let me know if you want changes."
+    )
+    cleaned = _clean_message(raw, detailed=True)
+    assert cleaned == (
+        "feat(auth): add refresh token rotation\n\n"
+        "- Rotate refresh tokens on each use"
+    )
+
+
+def test_clean_message_returns_empty_for_preamble_only_output():
+    raw = "Here is the commit message in the format specified:"
+    assert _clean_message(raw) == ""
+
+
+def test_generate_commit_message_falls_back_on_preamble_only_ai_response():
+    mock_result = MagicMock(
+        stdout="Here is the commit message in the format specified:\n",
+        returncode=0,
+        stderr="",
+    )
+    files = [StagedFile(status="A", path="smartcommit/new_feature.py")]
+    with patch("subprocess.run", return_value=mock_result):
+        message = generate_commit_message("diff --git a/x b/x", files, model="llama3.2:3b")
+    assert message.startswith("feat")
+    assert "format specified" not in message.lower()
+
+
+def test_extract_candidates_ignores_intro_preamble_lines():
+    raw = (
+        "Here are 2 candidate commit messages:\n"
+        "feat(cli): add interactive menu\n"
+        "fix(cli): handle empty diff gracefully\n"
+    )
+    cands = _extract_candidates(raw, 2)
+    assert cands == [
+        "feat(cli): add interactive menu",
+        "fix(cli): handle empty diff gracefully",
+    ]

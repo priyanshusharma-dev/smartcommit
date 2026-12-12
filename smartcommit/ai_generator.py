@@ -306,64 +306,98 @@ def _truncate_header(header: str, max_len: int) -> str:
     return truncated
 
 
+_CONVENTIONAL_TYPES = "|".join(_EMOJI_BY_TYPE)
+_CONVENTIONAL_HEADER_RE = re.compile(
+    rf"^(?:{_CONVENTIONAL_TYPES})(?:\([^)]+\))?!?:\s+.+"
+)
+_INLINE_PREAMBLE_RE = re.compile(
+    r"^(?:(?:sure|certainly|of course|okay)[,!]?\s+)?"
+    r"(?:here(?:'s|\s+is|\s+are)\b[^:]*:"
+    r"|(?:below|following)\s+is\b[^:]*:"
+    r"|based\s+on\b[^:]*:"
+    r"|(?:the\s+)?(?:suggested|proposed|conventional|generated)?\s*commit(?:\s+message)?\s*:)\s*",
+    re.IGNORECASE,
+)
+_PREAMBLE_ONLY_RE = re.compile(
+    r"^(?:(?:sure|certainly|of course|okay)(?:[,!].*)?"
+    r"|(?:here(?:'s|\s+is|\s+are)|below\s+is|following\s+is|based\s+on|i\s+(?:have|'ve)\s+generated|the\s+(?:commit|following)\s+message\s+is)\b.*)"
+    r"$",
+    re.IGNORECASE,
+)
+
+
+def _clean_subject_candidate(line: str) -> str:
+    """Strip quotes, backticks, and inline conversational prefixes from a candidate line."""
+    candidate = line.strip().strip("`\"' ")
+    candidate = _INLINE_PREAMBLE_RE.sub("", candidate).strip()
+    return candidate.strip("`\"' ")
+
+
+def _is_preamble_line(raw_line: str, cleaned_candidate: str) -> bool:
+    """Return True if a line is conversational filler rather than a commit subject."""
+    if not cleaned_candidate:
+        return True
+    if raw_line.strip().endswith(":") or cleaned_candidate.endswith(":"):
+        return True
+    return bool(_PREAMBLE_ONLY_RE.match(cleaned_candidate))
+
+
+def _format_subject(subject: str) -> str:
+    """Remove trailing period (preserving ellipses) and clamp subject length."""
+    if subject.endswith(".") and not subject.endswith("..."):
+        subject = subject[:-1]
+    return _truncate_header(subject, settings.max_length)
+
+
 def _clean_message(raw: str, detailed: bool = False) -> str:
     """Strip ANSI codes, markdown code fences, meta preambles, and formatting."""
     text = strip_ansi(raw).strip()
-
-    # Strip code block fences if model wrapped entire output in ```
-    if text.startswith("```"):
-        lines = text.splitlines()
-        if lines and lines[0].startswith("```"):
-            lines = lines[1:]
-        if lines and lines[-1].strip() == "```":
-            lines = lines[:-1]
-        text = "\n".join(lines).strip()
-
-    # Strip conversational prefixes
-    prefixes = [
-        "Commit message:",
-        "Commit Message:",
-        "Suggested commit message:",
-        "Suggested commit:",
-        "Conventional commit:",
-        "Here is the commit message:",
-        "Here is your commit message:",
-    ]
-    for prefix in prefixes:
-        if text.lower().startswith(prefix.lower()):
-            text = text[len(prefix):].strip()
-
-    # Strip enclosing quotation marks
-    text = text.strip("`").strip('"').strip("'").strip()
-
-    if not detailed:
-        # Extract the first non-empty line
-        for line in text.splitlines():
-            line = line.strip().strip("`").strip('"').strip("'")
-            if line:
-                # Remove trailing period if present on subject line
-                if line.endswith(".") and not line.endswith("..."):
-                    line = line[:-1]
-                return _truncate_header(line, settings.max_length)
+    if not text:
         return ""
 
-    # In detailed mode: clean first line and preserve body
     lines = text.splitlines()
-    cleaned_lines: list[str] = []
-    first_line_found = False
+    start_idx: Optional[int] = None
+    subject = ""
 
-    for line in lines:
-        stripped = line.rstrip()
-        if not first_line_found:
-            if not stripped:
+    # Prefer the first line that matches a valid Conventional Commit header
+    for idx, line in enumerate(lines):
+        if line.strip().startswith("```"):
+            continue
+        candidate = _clean_subject_candidate(line)
+        if _CONVENTIONAL_HEADER_RE.match(candidate):
+            start_idx = idx
+            subject = candidate
+            break
+
+    # Fall back to the first non-fence, non-preamble line if no conventional header matched
+    if start_idx is None:
+        for idx, line in enumerate(lines):
+            if line.strip().startswith("```"):
                 continue
-            first_line = stripped.strip("`").strip('"').strip("'")
-            if first_line.endswith(".") and not first_line.endswith("..."):
-                first_line = first_line[:-1]
-            cleaned_lines.append(_truncate_header(first_line, settings.max_length))
-            first_line_found = True
-        else:
-            cleaned_lines.append(stripped)
+            candidate = _clean_subject_candidate(line)
+            if not _is_preamble_line(line, candidate):
+                start_idx = idx
+                subject = candidate
+                break
+
+    if start_idx is None or not subject:
+        return ""
+
+    formatted_subject = _format_subject(subject)
+    if not detailed:
+        return formatted_subject
+
+    # In detailed mode: preserve body lines after the subject, stopping at closing fence if opened
+    has_opening_fence = any(line.strip().startswith("```") for line in lines[:start_idx])
+    body_lines: list[str] = []
+    for line in lines[start_idx + 1 :]:
+        if has_opening_fence and line.strip() == "```":
+            break
+        body_lines.append(line.rstrip())
+    while body_lines and (not body_lines[-1].strip() or body_lines[-1].strip() == "```"):
+        body_lines.pop()
+
+    cleaned_lines = [formatted_subject, *body_lines]
 
     # Ensure a blank line exists after the subject line if a body exists
     if len(cleaned_lines) > 1 and cleaned_lines[1].strip() != "":
@@ -533,7 +567,7 @@ def generate_fallback_message(
 
     header = f"{commit_type}({scope})" if scope else commit_type
     first_line = f"{header}: {subject}"
-    if len(first_line) > settings.max_length:
+    if len(first_line) > settings.max_length: 
         first_line = first_line[: settings.max_length]
 
     if not detailed:
